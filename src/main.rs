@@ -7,6 +7,8 @@
 mod etat;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod jeu;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod maj;
 mod ui;
 #[cfg(windows)]
 mod win;
@@ -28,7 +30,9 @@ fn main() {
                 return match win::as_admin("--retirer") {
                     Ok(()) => {
                         win::undeclare();
-                        win::say("MHUR Live a été retiré de ce PC.");
+                        if std::env::args().nth(2).is_none() {
+                            win::say("MHUR Live a été retiré de ce PC.");
+                        }
                     }
                     Err(e) => win::say(&format!("MHUR Live n'a pas pu être retiré.\n\n{e:#}")),
                 };
@@ -37,9 +41,22 @@ fn main() {
         }
         // Une panne se dit, plutôt que de fermer la fenêtre sans un mot.
         std::panic::set_hook(Box::new(|i| win::say(&format!("MHUR Live s'est arrêté.\n\n{i}"))));
-        if !win::alone() {
-            return win::say("MHUR Live est déjà ouvert. Fermez-le d'abord pour installer une nouvelle version.");
+        match win::settle() {
+            Ok(true) => return,
+            Ok(false) => win::label(),
+            // Mieux vaut fonctionner depuis les téléchargements que pas du tout.
+            Err(_) => {}
         }
+        // Relancé juste après une mise à jour : la version précédente finit de se fermer.
+        let after = std::env::args().any(|a| a == "--apres");
+        if !win::alone(std::time::Duration::from_secs(if after { 10 } else { 0 })) {
+            return;
+        }
+        // Sans rien afficher : au pire, la fenêtre s'ouvre dans sa version actuelle.
+        if !after && maj::update().unwrap_or(false) && win::launch(&["--apres"]).is_ok() {
+            return;
+        }
+        win::tidy();
     }
     ui::run();
 }

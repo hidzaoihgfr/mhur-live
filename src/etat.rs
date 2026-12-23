@@ -46,6 +46,14 @@ pub fn save(s: &State) {
 pub fn load() -> State {
     std::fs::read(folder().join("etat.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
+/// Autres petites notes gardées à côté.
+pub fn read<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
+    std::fs::read(folder().join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+pub fn write(name: &str, v: &impl Serialize) {
+    let _ = std::fs::create_dir_all(folder());
+    let _ = std::fs::write(folder().join(name), serde_json::to_vec(v).unwrap_or_default());
+}
 pub fn forget() {
     let _ = std::fs::remove_dir_all(folder());
 }

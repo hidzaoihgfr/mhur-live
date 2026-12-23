@@ -26,7 +26,7 @@ const RULE: &str = "MHUR Live (temporaire)";
 const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MHUR Live";
 const HIDDEN: u32 = 0x0800_0000;
 
-fn wide(s: &str) -> Vec<u16> {
+pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 fn run(program: &str, args: &[&str]) -> bool {
@@ -176,12 +176,23 @@ pub fn cut() {
 }
 
 // ---------------- Installation ----------------
+//
+// Deux copies du programme :
+// - la fenêtre, dans le dossier de l'utilisateur, qui se met à jour toute seule ;
+// - la coupure, dans Program Files, lancée par une tâche de Windows avec des droits d'administrateur. Elle ne change qu'avec
+//   l'accord de l'utilisateur : rien de téléchargé ne reçoit ces droits en silence.
+
+/// Numéro de la coupure. À augmenter seulement si `cut` change : Windows redemande alors l'accord.
+const CUT: &str = "2";
 
 fn home() -> PathBuf {
-    std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| "C:\\Program Files".into()).join(NAME)
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Programs").join(NAME)
 }
 fn exe() -> PathBuf {
     home().join("MHUR Live.exe")
+}
+fn vault() -> PathBuf {
+    std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| "C:\\Program Files".into()).join(NAME)
 }
 fn links() -> Vec<PathBuf> {
     let mut v = vec![];
@@ -196,37 +207,106 @@ fn links() -> Vec<PathBuf> {
     v
 }
 
-/// Cette version est en place, et la tâche existe.
+/// L'accord a été donné pour cette coupure-là, et la tâche existe.
 pub fn is_ready() -> bool {
-    let me = std::env::current_exe().ok().and_then(|p| std::fs::read(p).ok());
-    me.is_some() && std::fs::read(exe()).ok() == me && run("schtasks", &["/query", "/tn", NAME])
+    std::fs::read_to_string(vault().join("coupure.txt")).map(|v| v.trim() == CUT).unwrap_or(false) && run("schtasks", &["/query", "/tn", NAME])
 }
 
-/// En administrateur : le programme va dans Program Files, où lui seul peut être modifié par un administrateur, puis la tâche est créée.
+/// En administrateur : la coupure va dans Program Files, que seul un administrateur peut modifier, puis la tâche est créée.
 pub fn install() -> Result<()> {
     if game().is_empty() {
         bail!("My Hero Ultra Rumble n'a pas été trouvé dans Steam sur ce PC.");
     }
-    std::fs::create_dir_all(home())?;
-    let me = std::env::current_exe()?;
-    if me != exe() {
-        std::fs::copy(&me, exe()).context("La version installée est encore ouverte : fermez-la, puis réessayez")?;
-    }
-    let what = format!("\"{}\" --couper", exe().display());
-    if !run("schtasks", &["/create", "/f", "/tn", NAME, "/sc", "once", "/st", "00:00", "/rl", "highest", "/tr", &what]) {
+    std::fs::create_dir_all(vault())?;
+    let to = vault().join("MHUR Live.exe");
+    std::fs::copy(std::env::current_exe()?, &to).context("L'ancienne version est encore ouverte : fermez-la, puis réessayez")?;
+    if !run("schtasks", &["/create", "/f", "/tn", NAME, "/sc", "once", "/st", "00:00", "/rl", "highest", "/tr", &format!("\"{}\" --couper", to.display())]) {
         bail!("Windows a refusé de créer la tâche.");
     }
+    std::fs::write(vault().join("coupure.txt"), CUT)?;
     Ok(())
 }
 
+fn erase_later(dir: &Path) {
+    let _ = Command::new("cmd").raw_arg(format!("/c ping -n 4 127.0.0.1 >nul & rmdir /s /q \"{}\"", dir.display())).creation_flags(HIDDEN).current_dir(std::env::temp_dir()).spawn();
+}
 pub fn remove() -> Result<()> {
     run("schtasks", &["/delete", "/f", "/tn", NAME]);
     unblock();
-    let _ = Command::new("cmd").raw_arg(format!("/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{}\"", home().display())).creation_flags(HIDDEN).current_dir(std::env::temp_dir()).spawn();
+    erase_later(&vault());
     Ok(())
 }
 
-/// Sans droits : raccourcis et fiche dans « Applications installées ».
+/// Demande à la fenêtre déjà ouverte de se fermer, et attend qu'elle l'ait fait.
+fn close_other() {
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        let Ok(h) = (unsafe { FindWindowW(None, w!("MHUR Live")) }) else { return };
+        let mut class = [0u16; 32];
+        unsafe {
+            // Un dossier du même nom ouvert dans l'Explorateur n'est pas à nous.
+            let n = GetClassNameW(h, &mut class) as usize;
+            if String::from_utf16_lossy(&class[..n]) == "CabinetWClass" {
+                return;
+            }
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// Met le programme à la place de celui installé. Windows permet de renommer un programme ouvert, pas de l'écraser.
+pub fn replace(data: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(home())?;
+    let (new, old) = (home().join("MHUR Live.nouveau.exe"), home().join("MHUR Live.ancien.exe"));
+    std::fs::write(&new, data)?;
+    let _ = std::fs::remove_file(&old);
+    if exe().exists() {
+        std::fs::rename(exe(), &old)?;
+    }
+    if let Err(e) = std::fs::rename(&new, exe()) {
+        let _ = std::fs::rename(&old, exe());
+        return Err(e.into());
+    }
+    Ok(())
+}
+/// Efface l'ancienne version, dès qu'elle a fini de se fermer.
+pub fn tidy() {
+    std::thread::spawn(|| {
+        let old = home().join("MHUR Live.ancien.exe");
+        for _ in 0..30 {
+            if !old.exists() || std::fs::remove_file(&old).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+pub fn launch(args: &[&str]) -> Result<()> {
+    Command::new(exe()).args(args).spawn()?;
+    Ok(())
+}
+
+/// Fichier ouvert depuis les téléchargements : il s'installe pour ce compte. `true` : la version installée a pris le relais.
+pub fn settle() -> Result<bool> {
+    let me = std::env::current_exe()?;
+    let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).map(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str())).unwrap_or(false);
+    if same(&me, &exe()) {
+        return Ok(false);
+    }
+    let mine = env!("CARGO_PKG_VERSION");
+    // Un vieux fichier retrouvé dans les téléchargements ne remplace pas une version plus récente.
+    let there = registry(HKEY_CURRENT_USER, UNINSTALL, "DisplayVersion").unwrap_or_default();
+    if !(exe().exists() && crate::maj::newer(&there, mine)) {
+        close_other();
+        replace(&std::fs::read(&me)?)?;
+        declare()?;
+    }
+    launch(&["--apres"])?;
+    Ok(true)
+}
+
+/// Raccourcis et fiche dans « Applications installées », sans droits particuliers.
 pub fn declare() -> Result<()> {
     let (target, dir) = (wide(&exe().to_string_lossy()), wide(&home().to_string_lossy()));
     for at in links() {
@@ -245,10 +325,17 @@ pub fn declare() -> Result<()> {
         .map_err(|_| anyhow!("raccourci impossible"))??;
     }
     let e = exe().display().to_string();
-    for (n, v) in [("DisplayName", NAME.to_string()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", NAME.into()), ("DisplayIcon", e.clone()), ("UninstallString", format!("\"{e}\" --desinstaller"))] {
+    for (n, v) in [("DisplayName", NAME.to_string()), ("Publisher", NAME.into()), ("DisplayIcon", e.clone()), ("UninstallString", format!("\"{e}\" --desinstaller"))] {
         put(n, &v);
     }
+    label();
     Ok(())
+}
+/// Numéro de version montré par Windows, à jour après chaque mise à jour.
+pub fn label() {
+    if registry(HKEY_CURRENT_USER, UNINSTALL, "DisplayVersion").as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+        put("DisplayVersion", env!("CARGO_PKG_VERSION"));
+    }
 }
 pub fn undeclare() {
     for l in links() {
@@ -259,6 +346,7 @@ pub fn undeclare() {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(k.as_ptr()));
     }
     etat::forget();
+    erase_later(&home());
 }
 
 /// Relance ce programme en administrateur pour une tâche, et attend la fin.
@@ -292,11 +380,22 @@ pub fn start_cut() -> Result<()> {
 
 // ---------------- Fenêtre ----------------
 
-/// Une seule fenêtre à la fois. `false` : elle est déjà ouverte.
-pub fn alone() -> bool {
-    unsafe {
-        let h = CreateMutexW(None, true, w!("Local\\MhurLive"));
-        h.is_ok() && GetLastError() != ERROR_ALREADY_EXISTS
+/// Une seule fenêtre à la fois. `false` : elle est déjà ouverte. `wait` : la précédente finit de partir.
+pub fn alone(wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    loop {
+        unsafe {
+            let Ok(h) = CreateMutexW(None, true, w!("Local\\MhurLive")) else { return true };
+            // Gardé jusqu'à la fin du programme.
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                return true;
+            }
+            let _ = CloseHandle(h);
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

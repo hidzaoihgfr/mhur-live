@@ -39,6 +39,11 @@ struct App {
 }
 
 pub fn run() {
+    // Machines d'essai sans carte graphique : tout se déroule, sauf l'affichage.
+    #[cfg(feature = "essai")]
+    if std::env::var_os("MHUR_SANS_FENETRE").is_some() {
+        return std::thread::sleep(Duration::from_secs(60));
+    }
     let viewport = egui::ViewportBuilder::default().with_title("MHUR Live").with_inner_size(FULL).with_resizable(false).with_decorations(false).with_transparent(true).with_always_on_top().with_icon(icon());
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let (tx, keys) = channel();
@@ -303,7 +308,7 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             #[cfg(windows)]
-            let r = crate::win::as_admin("--installer").and_then(|_| crate::win::declare()).map_err(|e| format!("{e:#}"));
+            let r = crate::win::as_admin("--installer").map_err(|e| format!("{e:#}"));
             #[cfg(not(windows))]
             let r = Ok(());
             let _ = tx.send(r);

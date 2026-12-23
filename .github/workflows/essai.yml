@@ -1,4 +1,7 @@
 name: Essai sous Windows
+
+# Compile MHUR Live et l'essaie sur un vrai Windows. Un envoi nommé « Publier… » met la version en ligne si tout passe :
+# les MHUR Live installés la prennent à leur prochain lancement.
 on:
   push:
     branches: [main]
@@ -18,26 +21,39 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test --locked --release
-      - run: cargo build --locked --release --bin mhur-live --example faux_jeu
-      - name: OpenGL logiciel, pour l'essai seulement
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download --repo pal1000/mesa-dist-win --pattern "mesa3d-*-release-msvc.7z" --output mesa.7z
-          7z x mesa.7z -omesa "x64\opengl32.dll" "x64\libgallium_wgl.dll" "x64\libglapi.dll" | Select-Object -Last 3
-          Get-ChildItem mesa\x64 | Format-Table Name, Length
+      - run: cargo test --locked --release --features essai
+      - run: cargo build --locked --release --features essai --bin mhur-live --example faux_jeu
       - name: Un vrai Windows, un faux jeu
         shell: pwsh
         run: .github\essai.ps1
-      - name: Déposer le programme
-        if: always()
+      # La version à donner : la même, sans les commandes d'essai.
+      - name: Version à installer
+        shell: pwsh
+        run: |
+          cargo build --locked --release --bin mhur-live
+          New-Item -ItemType Directory -Force sortie | Out-Null; Copy-Item target\release\mhur-live.exe sortie\MHUR-Live.exe
+          $av = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          if (Test-Path $av) { $dit = & $av -Scan -ScanType 3 -File "$pwd\sortie\MHUR-Live.exe" -DisableRemediation | Out-String; $dit; if ($dit -match "LIST OF DETECTED THREATS") { exit 1 } }
+          exit 0
+      - name: Déposer la version d'essai
+        if: ${{ !startsWith(github.event.head_commit.message, 'Publier') }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Copy-Item target\release\mhur-live.exe "MHUR-Live.exe"
           gh release delete essai --cleanup-tag --yes 2>&1 | Out-Null
-          gh release create essai MHUR-Live.exe --target $env:GITHUB_SHA --prerelease --title "MHUR Live, version d'essai" --notes "Construction du moment."
+          gh release create essai sortie\MHUR-Live.exe --target $env:GITHUB_SHA --prerelease --title "MHUR Live, version d'essai" --notes "Construction du moment, pas encore publiée. Prenez plutôt la dernière version."
+          exit $LASTEXITCODE
+      - name: Publier
+        if: startsWith(github.event.head_commit.message, 'Publier')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          $v = (Select-String '^version = "(.+)"' Cargo.toml).Matches[0].Groups[1].Value
+          $points = git log -1 --format=%b | Where-Object { $_ -match '^(- |  )' }
+          @{ version = $v; url = "https://github.com/hidzaoihgfr/mhur-live/releases/download/v$v/MHUR-Live.exe"; sha256 = (Get-FileHash sortie\MHUR-Live.exe).Hash.ToLower() } | ConvertTo-Json | Set-Content sortie\version.json -Encoding utf8NoBOM
+          gh release delete essai --cleanup-tag --yes 2>&1 | Out-Null
+          gh release create "v$v" sortie\MHUR-Live.exe sortie\version.json --target $env:GITHUB_SHA --title "MHUR Live $v" --notes ($points -join "`n")
           exit $LASTEXITCODE
