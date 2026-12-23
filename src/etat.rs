@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Durée d'une coupure.
-pub const SECONDS: u64 = 25;
+/// Durée d'une coupure. Le jeu s'en rend compte dès que ses connexions se ferment.
+pub const SECONDS: u64 = 3;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub enum Phase {
@@ -45,14 +45,6 @@ pub fn save(s: &State) {
 }
 pub fn load() -> State {
     std::fs::read(folder().join("etat.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-}
-/// Demande de rétablir tout de suite.
-pub fn ask_stop(on: bool) {
-    let f = folder().join("retablir");
-    let _ = if on { std::fs::write(f, "") } else { std::fs::remove_file(f) };
-}
-pub fn stop_asked() -> bool {
-    folder().join("retablir").exists()
 }
 pub fn forget() {
     let _ = std::fs::remove_dir_all(folder());

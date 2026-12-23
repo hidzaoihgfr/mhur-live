@@ -6,9 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Marge laissée à l'ombre autour du verre.
-const AIR: f32 = 14.0;
-const FULL: Vec2 = vec2(312.0, 206.0);
-const SMALL: Vec2 = vec2(248.0, 78.0);
+const AIR: f32 = 16.0;
+const FULL: Vec2 = vec2(316.0, 210.0);
+const SMALL: Vec2 = vec2(252.0, 82.0);
 const TEXT: Color32 = Color32::from_rgb(244, 245, 247);
 const INK: Color32 = Color32::from_rgb(10, 11, 14);
 
@@ -35,7 +35,7 @@ struct App {
     #[cfg_attr(not(windows), allow(dead_code))]
     looked: Option<Instant>,
     keys: Receiver<()>,
-    dressed: bool,
+    sized: bool,
 }
 
 pub fn run() {
@@ -109,15 +109,32 @@ fn outline(r: Rect, radius: f32) -> Vec<(Pos2, Vec2)> {
     v
 }
 
-/// Remplit la forme avec une couleur qui dépend de l'endroit.
+/// Bande qui suit le contour, d'un écart à l'autre, avec une couleur de chaque côté. D'un seul tenant : aucun point ne ressort.
+fn band(m: &mut egui::Mesh, edge: &[(Pos2, Vec2)], from: f32, to: f32, color: impl Fn(usize) -> (Color32, Color32)) {
+    let start = m.vertices.len() as u32;
+    for (i, (q, n)) in edge.iter().enumerate() {
+        let (a, b) = color(i);
+        m.colored_vertex(*q + *n * from, a);
+        m.colored_vertex(*q + *n * to, b);
+    }
+    let n = edge.len() as u32;
+    for i in 0..n {
+        let (a, b) = (start + 2 * i, start + 2 * ((i + 1) % n));
+        m.add_triangle(a, a + 1, b);
+        m.add_triangle(a + 1, b + 1, b);
+    }
+}
+
+/// Remplit la forme avec une couleur qui dépend de l'endroit, et un bord adouci.
 fn fill(p: &Painter, edge: &[(Pos2, Vec2)], center: Pos2, color: impl Fn(Pos2) -> Color32) {
     let mut m = egui::Mesh::default();
     m.colored_vertex(center, color(center));
-    for (q, _) in edge {
-        m.colored_vertex(*q, color(*q));
+    for (q, n) in edge {
+        m.colored_vertex(*q - *n * 0.5, color(*q));
     }
     let n = edge.len() as u32;
     (0..n).for_each(|i| m.add_triangle(0, 1 + i, 1 + (i + 1) % n));
+    band(&mut m, edge, -0.5, 0.5, |i| (color(edge[i].0), Color32::TRANSPARENT));
     p.add(egui::Shape::mesh(m));
 }
 
@@ -125,17 +142,18 @@ fn fill(p: &Painter, edge: &[(Pos2, Vec2)], center: Pos2, color: impl Fn(Pos2) -
 fn rim(p: &Painter, r: Rect, radius: f32, strength: f32) {
     let edge = outline(r.shrink(0.6), radius);
     let light = vec2(-0.55, -0.83);
-    for i in 0..edge.len() {
-        let ((a, n), (b, _)) = (edge[i], edge[(i + 1) % edge.len()]);
-        // Sur une forme toute ronde, les côtés n'ont pas de longueur : ils feraient un point brillant.
-        if a.distance(b) < 0.05 {
-            continue;
-        }
+    let shine = |i: usize| {
+        let (a, n) = edge[i];
         let across = ((a.x - r.left()) / r.width()).clamp(0.0, 1.0);
         let d = n.dot(light);
         let glow = if d > 0.0 { d * d * (0.62 - 0.40 * across) } else { d * d * 0.26 * across };
-        p.line_segment([a, b], Stroke::new(1.15, white((0.075 + glow) * strength)));
-    }
+        white((0.075 + glow) * strength)
+    };
+    let mut m = egui::Mesh::default();
+    band(&mut m, &edge, 0.9, 0.35, |i| (Color32::TRANSPARENT, shine(i)));
+    band(&mut m, &edge, 0.35, -0.35, |i| (shine(i), shine(i)));
+    band(&mut m, &edge, -0.35, -1.0, |i| (shine(i), Color32::TRANSPARENT));
+    p.add(egui::Shape::mesh(m));
 }
 
 /// Panneau de verre sombre : ombre, matière, reflet, liseré.
@@ -169,7 +187,10 @@ fn button(ui: &mut Ui, r: Rect, text: &str, bright: bool, on: bool) -> bool {
     let (radius, edge) = (r.height() / 2.0, outline(r, r.height() / 2.0));
     let dim = if on { 1.0 } else { 0.45 };
     if bright {
-        p.rect_filled(r.expand(3.0).translate(vec2(0.0, 2.0)), radius + 3.0, white(0.035 + 0.05 * how));
+        for i in 1..=6 {
+            let g = i as f32 * 1.1;
+            p.rect_filled(r.expand(g), radius + g, white((0.010 + 0.014 * how) * dim));
+        }
         fill(p, &edge, r.center(), |q| {
             let t = (q.y - r.top()) / r.height();
             white((0.97 - 0.20 * t + 0.10 * how).min(1.0) * dim)
@@ -201,7 +222,7 @@ impl App {
         let ready = crate::win::is_ready();
         #[cfg(not(windows))]
         let ready = std::env::var("MHUR_DEMO").as_deref() != Ok("neuf");
-        let mut a = App { setup: if ready { Setup::Done } else { Setup::Needed }, small: false, state: State::default(), asked: None, shown: None, note: String::new(), game: (true, false), looked: None, keys, dressed: false };
+        let mut a = App { setup: if ready { Setup::Done } else { Setup::Needed }, small: false, state: State::default(), asked: None, shown: None, note: String::new(), game: (true, false), looked: None, keys, sized: false };
         a.demo();
         a
     }
@@ -210,7 +231,7 @@ impl App {
     fn demo(&mut self) {
         #[cfg(not(windows))]
         match std::env::var("MHUR_DEMO").as_deref() {
-            Ok("coupe") => (self.game.1, self.state) = (true, State { phase: Phase::Cut, at: etat::now() - 6000, closed: 3, firewall: true, ..Default::default() }),
+            Ok("coupe") => (self.game.1, self.state) = (true, State { phase: Phase::Cut, at: etat::now() - 900, closed: 3, firewall: true, ..Default::default() }),
             Ok("fini") => (self.game.1, self.shown, self.state) = (true, Some(Instant::now()), State { phase: Phase::Done, closed: 4, firewall: true, ..Default::default() }),
             Ok("petit") => (self.game.1, self.small) = (true, true),
             Ok("absent") => {}
@@ -323,13 +344,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if !self.dressed {
-            self.dressed = true;
-            #[cfg(windows)]
-            crate::win::stay_behind_keyboard();
-            if self.small {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(SMALL));
-            }
+        #[cfg(windows)]
+        crate::win::dress();
+        if !std::mem::replace(&mut self.sized, true) && self.small {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(SMALL));
         }
         self.follow();
         let busy = self.state.phase == Phase::Cut || self.asked.is_some();
@@ -342,12 +360,11 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
-        let left = SECONDS.saturating_sub(etat::now().saturating_sub(self.state.at) / 1000);
         let (label, bright, on) = match (&self.setup, busy) {
             (Setup::Needed, _) => ("Autoriser".to_string(), true, true),
             (Setup::Working(_), _) => ("Un instant…".into(), false, false),
-            (_, true) if self.state.phase == Phase::Cut => (if self.small { format!("Coupé · {left} s") } else { format!("Rétablir · {left} s") }, false, true),
-            (_, true) => ("Coupure…".into(), false, false),
+            (_, true) if self.state.phase == Phase::Cut => ("Déconnexion…".into(), false, false),
+            (_, true) => ("Un instant…".into(), false, false),
             _ => ("Quitter le groupe".into(), true, true),
         };
         let resize = |s: Vec2| ctx.send_viewport_cmd(ViewportCommand::InnerSize(s));
@@ -398,9 +415,8 @@ impl eframe::App for App {
             hit
         };
         if hit {
-            match (&self.setup, self.state.phase) {
-                (Setup::Needed, _) => self.allow(&ctx),
-                (_, Phase::Cut) => etat::ask_stop(true),
+            match &self.setup {
+                Setup::Needed => self.allow(&ctx),
                 _ => self.cut(),
             }
         }

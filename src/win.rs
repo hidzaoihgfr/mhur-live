@@ -9,6 +9,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::Com::*;
@@ -141,7 +142,6 @@ pub fn cut() {
     let exes = game();
     let ids = pids(&names(&exes));
     let mut s = State { at: etat::now(), ..Default::default() };
-    etat::ask_stop(false);
     if ids.is_empty() {
         s.phase = Phase::Absent;
         return etat::save(&s);
@@ -155,16 +155,15 @@ pub fn cut() {
     }
     let start = Instant::now();
     let mut refused = 0;
-    while start.elapsed() < Duration::from_secs(SECONDS) && !etat::stop_asked() {
+    while start.elapsed() < Duration::from_secs(SECONDS) {
         let (c, r, six) = close(&ids);
         s.closed += c;
         refused += r;
         s.held = s.held.max(six);
         etat::save(&s);
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(250));
     }
     unblock();
-    etat::ask_stop(false);
     if s.closed == 0 && refused > 0 {
         (s.phase, s.error) = (Phase::Failed, "Windows a refusé de fermer les connexions".into());
     } else {
@@ -301,19 +300,29 @@ pub fn alone() -> bool {
     }
 }
 
-/// Un clic sur le bouton ne prend pas le clavier au jeu.
-pub fn stay_behind_keyboard() {
+/// Une fenêtre nue : sans le cadre, l'ombre et les coins que Windows 11 dessine autour, et qui ne prend pas le clavier au jeu.
+/// À revoir régulièrement : ces réglages sont remis à zéro quand la fenêtre s'affiche.
+pub fn dress() {
     unsafe {
-        if let Ok(h) = FindWindowW(None, w!("MHUR Live")) {
-            // Un dossier du même nom peut être ouvert dans l'Explorateur.
-            let mut pid = 0;
-            GetWindowThreadProcessId(h, Some(&mut pid));
-            if pid != GetCurrentProcessId() {
-                return;
-            }
-            let s = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            SetWindowLongPtrW(h, GWL_EXSTYLE, s | WS_EX_NOACTIVATE.0 as isize);
+        let Ok(h) = FindWindowW(None, w!("MHUR Live")) else { return };
+        // Un dossier du même nom peut être ouvert dans l'Explorateur.
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        if pid != GetCurrentProcessId() {
+            return;
         }
+        let (s, x) = (GetWindowLongPtrW(h, GWL_STYLE), GetWindowLongPtrW(h, GWL_EXSTYLE));
+        let frame = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        let (bare, quiet) = ((s & !(frame.0 as isize)) | WS_POPUP.0 as isize, x | WS_EX_NOACTIVATE.0 as isize);
+        if (s, x) == (bare, quiet) {
+            return;
+        }
+        SetWindowLongPtrW(h, GWL_STYLE, bare);
+        SetWindowLongPtrW(h, GWL_EXSTYLE, quiet);
+        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let (corner, none) = (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
+        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
     }
 }
 

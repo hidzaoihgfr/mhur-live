@@ -35,6 +35,8 @@ fn main() {
             }
             _ => {}
         }
+        // Une panne se dit, plutôt que de fermer la fenêtre sans un mot.
+        std::panic::set_hook(Box::new(|i| win::say(&format!("MHUR Live s'est arrêté.\n\n{i}"))));
         if !win::alone() {
             return win::say("MHUR Live est déjà ouvert. Fermez-le d'abord pour installer une nouvelle version.");
         }
