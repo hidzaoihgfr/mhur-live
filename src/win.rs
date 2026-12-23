@@ -1,6 +1,6 @@
 //! Ce que l'application demande à Windows. Le jeu n'est ni ouvert, ni lu, ni modifié : on ne regarde que la liste des programmes
 //! et celle des connexions, comme le Gestionnaire des tâches.
-use crate::etat::{self, Phase, State, SECONDS};
+use crate::etat::{self, Phase, State};
 use crate::jeu;
 use anyhow::{anyhow, bail, Context, Result};
 use std::os::windows::process::CommandExt;
@@ -9,7 +9,6 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::System::Com::*;
@@ -20,9 +19,11 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_F9};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+use winit::platform::windows::{CornerPreference, WindowExtWindows};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::Window;
 
 const NAME: &str = "MHUR Live";
-const RULE: &str = "MHUR Live (temporaire)";
 const UNINSTALL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\MHUR Live";
 const HIDDEN: u32 = 0x0800_0000;
 
@@ -101,9 +102,9 @@ fn table(family: u32) -> Vec<u8> {
     vec![]
 }
 
-/// Ferme les connexions de ces programmes. Renvoie celles fermées, celles refusées, et celles en IPv6.
-fn close(ids: &[u32]) -> (u32, u32, u32) {
-    let (mut closed, mut refused, mut six) = (0, 0, 0);
+/// Connexions ouvertes de ces programmes vers l'extérieur, et nombre de celles en IPv6, que Windows ne sait pas fermer.
+fn open_links(ids: &[u32]) -> (Vec<MIB_TCPROW_LH>, u32) {
+    let (mut out, mut six) = (vec![], 0);
     unsafe {
         let b = table(AF_INET.0 as u32);
         if b.len() >= 4 {
@@ -111,11 +112,9 @@ fn close(ids: &[u32]) -> (u32, u32, u32) {
             for i in 0..t.dwNumEntries as usize {
                 let r = std::ptr::read_unaligned(t.table.as_ptr().add(i));
                 // 2 : en attente d'appels ; 11 : déjà finie. Les adresses en 127 restent sur ce PC.
-                if !ids.contains(&r.dwOwningPid) || matches!(r.dwState, 2 | 11) || r.dwRemoteAddr & 0xff == 127 || r.dwRemoteAddr == 0 {
-                    continue;
+                if ids.contains(&r.dwOwningPid) && !matches!(r.dwState, 2 | 11) && r.dwRemoteAddr & 0xff != 127 && r.dwRemoteAddr != 0 {
+                    out.push(MIB_TCPROW_LH { Anonymous: MIB_TCPROW_LH_0 { dwState: 12 }, dwLocalAddr: r.dwLocalAddr, dwLocalPort: r.dwLocalPort, dwRemoteAddr: r.dwRemoteAddr, dwRemotePort: r.dwRemotePort });
                 }
-                let row = MIB_TCPROW_LH { Anonymous: MIB_TCPROW_LH_0 { dwState: 12 }, dwLocalAddr: r.dwLocalAddr, dwLocalPort: r.dwLocalPort, dwRemoteAddr: r.dwRemoteAddr, dwRemotePort: r.dwRemotePort };
-                if SetTcpEntry(&row) == 0 { closed += 1 } else { refused += 1 }
             }
         }
         let b = table(AF_INET6.0 as u32);
@@ -127,20 +126,26 @@ fn close(ids: &[u32]) -> (u32, u32, u32) {
             }
         }
     }
-    (closed, refused, six)
+    (out, six)
 }
 
-fn unblock() {
-    run("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={RULE}")]);
+fn same(a: &MIB_TCPROW_LH, b: &MIB_TCPROW_LH) -> bool {
+    (a.dwLocalPort, a.dwRemoteAddr, a.dwRemotePort) == (b.dwLocalPort, b.dwRemoteAddr, b.dwRemotePort)
 }
-fn block(p: &Path) -> bool {
-    ["out", "in"].iter().all(|d| run("netsh", &["advfirewall", "firewall", "add", "rule", &format!("name={RULE}"), &format!("dir={d}"), "action=block", &format!("program={}", p.display()), "enable=yes", "profile=any"]))
+
+/// Blocages du pare-feu laissés par les toutes premières versions, si l'une d'elles a été interrompue.
+fn sweep() {
+    for n in ["MHUR Live (temporaire)", "Quitter le groupe (temporaire)"] {
+        run("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={n}")]);
+    }
 }
 
 /// La coupure elle-même, faite par la tâche de Windows, avec les droits donnés une fois.
+///
+/// Les connexions du moment sont fermées, une seule fois : le serveur l'apprend aussitôt, et le jeu peut se reconnecter dès
+/// qu'il le veut. Bloquer internet en plus ne sortait pas du groupe, et empêchait de revenir sans relancer le jeu.
 pub fn cut() {
-    let exes = game();
-    let ids = pids(&names(&exes));
+    let ids = pids(&names(&game()));
     let mut s = State { at: etat::now(), ..Default::default() };
     if ids.is_empty() {
         s.phase = Phase::Absent;
@@ -148,22 +153,21 @@ pub fn cut() {
     }
     s.phase = Phase::Cut;
     etat::save(&s);
-    unblock();
-    s.firewall = exes.iter().map(|p| block(p)).fold(true, |a, b| a && b);
-    unsafe {
-        let _ = Beep(500, 200);
-    }
-    let start = Instant::now();
+    let (all, six) = open_links(&ids);
+    s.held = six;
     let mut refused = 0;
-    while start.elapsed() < Duration::from_secs(SECONDS) {
-        let (c, r, six) = close(&ids);
-        s.closed += c;
-        refused += r;
-        s.held = s.held.max(six);
-        etat::save(&s);
-        std::thread::sleep(Duration::from_millis(250));
+    for l in &all {
+        if unsafe { SetTcpEntry(l) } == 0 { s.closed += 1 } else { refused += 1 }
     }
-    unblock();
+    // Une connexion en plein échange peut rater le premier passage. Les nouvelles, elles, sont laissées tranquilles.
+    std::thread::sleep(Duration::from_millis(200));
+    for l in open_links(&ids).0.iter().filter(|l| all.iter().any(|x| same(x, l))) {
+        unsafe { SetTcpEntry(l) };
+    }
+    let ip = |a: u32| std::net::Ipv4Addr::from(a.to_ne_bytes());
+    let port = |p: u32| (p as u16).swap_bytes();
+    // Sur ce PC seulement : sert à comprendre, si un jour la coupure ne suffit plus.
+    etat::note(&format!("{} fermée(s), {refused} refusée(s), {six} en IPv6 : {}", s.closed, all.iter().map(|l| format!("{}:{}", ip(l.dwRemoteAddr), port(l.dwRemotePort))).collect::<Vec<_>>().join(" ")));
     if s.closed == 0 && refused > 0 {
         (s.phase, s.error) = (Phase::Failed, "Windows a refusé de fermer les connexions".into());
     } else {
@@ -171,7 +175,7 @@ pub fn cut() {
     }
     etat::save(&s);
     unsafe {
-        let _ = (Beep(800, 120), Beep(1000, 160));
+        let _ = (Beep(700, 90), Beep(1000, 130));
     }
 }
 
@@ -183,7 +187,7 @@ pub fn cut() {
 //   l'accord de l'utilisateur : rien de téléchargé ne reçoit ces droits en silence.
 
 /// Numéro de la coupure. À augmenter seulement si `cut` change : Windows redemande alors l'accord.
-const CUT: &str = "2";
+const CUT: &str = "3";
 
 fn home() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default().join("Programs").join(NAME)
@@ -224,6 +228,7 @@ pub fn install() -> Result<()> {
         bail!("Windows a refusé de créer la tâche.");
     }
     std::fs::write(vault().join("coupure.txt"), CUT)?;
+    sweep();
     Ok(())
 }
 
@@ -232,7 +237,7 @@ fn erase_later(dir: &Path) {
 }
 pub fn remove() -> Result<()> {
     run("schtasks", &["/delete", "/f", "/tn", NAME]);
-    unblock();
+    sweep();
     erase_later(&vault());
     Ok(())
 }
@@ -399,29 +404,47 @@ pub fn alone(wait: Duration) -> bool {
     }
 }
 
-/// Une fenêtre nue : sans le cadre, l'ombre et les coins que Windows 11 dessine autour, et qui ne prend pas le clavier au jeu.
-/// À revoir régulièrement : ces réglages sont remis à zéro quand la fenêtre s'affiche.
-pub fn dress() {
+fn handle(w: &Window) -> Option<HWND> {
+    match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+/// Une fenêtre nue. egui demande à Windows une ombre pour les fenêtres sans cadre : elle ajoute une bordure autour, et un trait
+/// d'un pixel en haut. Et un clic ne doit pas prendre le clavier au jeu, ce que chaque changement de style remet à zéro.
+pub fn dress(w: &Window, first: bool) {
+    if first {
+        w.set_undecorated_shadow(false);
+        w.set_corner_preference(CornerPreference::DoNotRound);
+        w.set_border_color(None);
+    }
+    let Some(h) = handle(w) else { return };
     unsafe {
-        let Ok(h) = FindWindowW(None, w!("MHUR Live")) else { return };
-        // Un dossier du même nom peut être ouvert dans l'Explorateur.
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid != GetCurrentProcessId() {
-            return;
+        let x = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        if x & WS_EX_NOACTIVATE.0 as isize == 0 {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, x | WS_EX_NOACTIVATE.0 as isize);
         }
-        let (s, x) = (GetWindowLongPtrW(h, GWL_STYLE), GetWindowLongPtrW(h, GWL_EXSTYLE));
-        let frame = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-        let (bare, quiet) = ((s & !(frame.0 as isize)) | WS_POPUP.0 as isize, x | WS_EX_NOACTIVATE.0 as isize);
-        if (s, x) == (bare, quiet) {
-            return;
+    }
+}
+
+/// Souris et fenêtre au début d'un déplacement. Celui de Windows ne marche pas pour une fenêtre qui ne prend pas le clavier.
+#[derive(Clone, Copy)]
+pub struct Grab(POINT, RECT);
+pub fn grab(w: &Window) -> Option<Grab> {
+    let (mut p, mut r) = (POINT::default(), RECT::default());
+    unsafe {
+        GetCursorPos(&mut p).ok()?;
+        GetWindowRect(handle(w)?, &mut r).ok()?;
+    }
+    Some(Grab(p, r))
+}
+pub fn follow(w: &Window, g: Grab) {
+    let mut p = POINT::default();
+    unsafe {
+        if let (Some(h), Ok(())) = (handle(w), GetCursorPos(&mut p)) {
+            let _ = SetWindowPos(h, None, g.1.left + p.x - g.0.x, g.1.top + p.y - g.0.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
-        SetWindowLongPtrW(h, GWL_STYLE, bare);
-        SetWindowLongPtrW(h, GWL_EXSTYLE, quiet);
-        let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        let (corner, none) = (DWMWCP_DONOTROUND, DWMWA_COLOR_NONE);
-        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
-        let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &none as *const _ as *const _, 4);
     }
 }
 

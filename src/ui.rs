@@ -1,5 +1,5 @@
 //! La fenêtre : un petit panneau de verre sombre, posé au premier plan. Il se réduit à un seul bouton.
-use crate::etat::{self, Phase, State, SECONDS};
+use crate::etat::{self, Phase, State};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, ViewportCommand};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -35,7 +35,10 @@ struct App {
     #[cfg_attr(not(windows), allow(dead_code))]
     looked: Option<Instant>,
     keys: Receiver<()>,
-    sized: bool,
+    /// Images dessinées depuis l'ouverture.
+    drawn: u32,
+    #[cfg(windows)]
+    grab: Option<crate::win::Grab>,
 }
 
 pub fn run() {
@@ -45,7 +48,13 @@ pub fn run() {
         return std::thread::sleep(Duration::from_secs(60));
     }
     let viewport = egui::ViewportBuilder::default().with_title("MHUR Live").with_inner_size(FULL).with_resizable(false).with_decorations(false).with_transparent(true).with_always_on_top().with_icon(icon());
-    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        #[cfg(feature = "essai")]
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
     let (tx, keys) = channel();
     let r = eframe::run_native("MHUR Live", options, Box::new(move |cc| {
         fonts(&cc.egui_ctx);
@@ -227,7 +236,7 @@ impl App {
         let ready = crate::win::is_ready();
         #[cfg(not(windows))]
         let ready = std::env::var("MHUR_DEMO").as_deref() != Ok("neuf");
-        let mut a = App { setup: if ready { Setup::Done } else { Setup::Needed }, small: false, state: State::default(), asked: None, shown: None, note: String::new(), game: (true, false), looked: None, keys, sized: false };
+        let mut a = App { setup: if ready { Setup::Done } else { Setup::Needed }, small: false, state: State::default(), asked: None, shown: None, note: String::new(), game: (true, false), looked: None, keys, drawn: 0, #[cfg(windows)] grab: None };
         a.demo();
         a
     }
@@ -236,8 +245,8 @@ impl App {
     fn demo(&mut self) {
         #[cfg(not(windows))]
         match std::env::var("MHUR_DEMO").as_deref() {
-            Ok("coupe") => (self.game.1, self.state) = (true, State { phase: Phase::Cut, at: etat::now() - 900, closed: 3, firewall: true, ..Default::default() }),
-            Ok("fini") => (self.game.1, self.shown, self.state) = (true, Some(Instant::now()), State { phase: Phase::Done, closed: 4, firewall: true, ..Default::default() }),
+            Ok("coupe") => (self.game.1, self.state) = (true, State { phase: Phase::Cut, at: etat::now() - 900, closed: 3, ..Default::default() }),
+            Ok("fini") => (self.game.1, self.shown, self.state) = (true, Some(Instant::now()), State { phase: Phase::Done, closed: 4, ..Default::default() }),
             Ok("petit") => (self.game.1, self.small) = (true, true),
             Ok("absent") => {}
             _ => self.game.1 = true,
@@ -270,7 +279,7 @@ impl App {
             }
             let (now, s) = (etat::now(), etat::load());
             // Une coupure finie depuis longtemps, ou interrompue net, n'est plus d'actualité.
-            let fresh = now.saturating_sub(s.at) < (SECONDS + 8) * 1000;
+            let fresh = now.saturating_sub(s.at) < 10_000;
             if fresh && s != self.state {
                 if s.phase != Phase::Cut && (self.asked.is_some() || self.state.phase == Phase::Cut) {
                     self.shown = Some(Instant::now());
@@ -325,13 +334,12 @@ impl App {
         match (&self.setup, s.phase) {
             (Setup::Needed, _) => "Windows demandera votre accord, une seule fois.".into(),
             (Setup::Working(_), _) => "Répondez à la question de Windows…".into(),
-            (_, Phase::Cut) => format!("{} fermée{}, pour le jeu seulement.", conn(s.closed), if s.closed > 1 { "s" } else { "" }),
+            (_, Phase::Cut) => "Pour le jeu seulement.".into(),
             _ if self.shown.is_some() => match s.phase {
                 Phase::Absent => "Le jeu n'est pas ouvert.".into(),
                 Phase::Failed => s.error.clone(),
-                _ if s.closed == 0 && s.held == 0 => "Internet rétabli. Aucune connexion trouvée.".into(),
-                _ if !s.firewall => format!("{} fermée{}, mais pare-feu inactif.", conn(s.closed), if s.closed > 1 { "s" } else { "" }),
-                _ => format!("Internet rétabli. {} fermée{}.", conn(s.closed), if s.closed > 1 { "s" } else { "" }),
+                _ if s.closed == 0 => "Aucune connexion du jeu à fermer.".into(),
+                _ => format!("{} fermée{}. Vous pouvez revenir.", conn(s.closed), if s.closed > 1 { "s" } else { "" }),
             },
             _ => "Ctrl + Alt + F9 marche aussi pendant le jeu.".into(),
         }
@@ -347,12 +355,22 @@ impl eframe::App for App {
         [0.0; 4]
     }
 
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(windows)]
-        crate::win::dress();
-        if !std::mem::replace(&mut self.sized, true) && self.small {
+        let window = frame.winit_window().cloned();
+        #[cfg(windows)]
+        if let Some(w) = &window {
+            // La fenêtre se montre après la première image, ce qui défait une partie de ces réglages.
+            crate::win::dress(w, self.drawn < 4);
+        }
+        if self.drawn == 0 && self.small {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(SMALL));
+        }
+        self.drawn = self.drawn.saturating_add(1);
+        if self.drawn < 5 {
+            ctx.request_repaint();
         }
         self.follow();
         let busy = self.state.phase == Phase::Cut || self.asked.is_some();
@@ -361,7 +379,20 @@ impl eframe::App for App {
         let r = Rect::from_min_size(Pos2::ZERO, if self.small { SMALL } else { FULL }).shrink(AIR);
         glass(ui.painter(), r, if self.small { r.height() / 2.0 } else { 24.0 });
         // Tout le verre sert à déplacer la fenêtre.
-        if ui.interact(r, ui.scope_id().with("verre"), Sense::drag()).drag_started() {
+        let held = ui.interact(r, ui.scope_id().with("verre"), Sense::drag());
+        #[cfg(windows)]
+        if let Some(w) = &window {
+            if held.drag_started() {
+                self.grab = crate::win::grab(w);
+            } else if let (true, Some(g)) = (held.dragged(), self.grab) {
+                crate::win::follow(w, g);
+            }
+            if held.dragged() {
+                ctx.request_repaint();
+            }
+        }
+        #[cfg(not(windows))]
+        if held.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
 
@@ -408,11 +439,6 @@ impl eframe::App for App {
             p.circle_filled(pos2(x + 4.0, r.top() + 55.0), 3.4, dot);
             p.text(pos2(x + 17.0, r.top() + 55.0), Align2::LEFT_CENTER, said, FontId::proportional(13.0), white(0.66));
             let hit = button(ui, Rect::from_min_size(pos2(r.left() + 16.0, r.top() + 78.0), vec2(r.width() - 32.0, 46.0)), &label, bright, on);
-            if self.state.phase == Phase::Cut {
-                // Temps restant : un trait de lumière qui se vide.
-                let w = (r.width() - 72.0) * (1.0 - (etat::now().saturating_sub(self.state.at) as f32 / (SECONDS as f32 * 1000.0)).min(1.0));
-                p.line_segment([pos2(r.left() + 36.0, r.top() + 131.0), pos2(r.left() + 36.0 + w, r.top() + 131.0)], Stroke::new(2.0, white(0.75)));
-            }
             let mut job = egui::text::LayoutJob::simple(self.line(), FontId::proportional(12.0), white(0.55), r.width() - 32.0);
             job.halign = egui::Align::Center;
             let g = p.layout_job(job);

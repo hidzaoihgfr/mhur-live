@@ -2,7 +2,7 @@
 
 Quitter un groupe de My Hero Ultra Rumble sans fermer le jeu.
 
-Pendant 3 secondes, le pare-feu de Windows bloque internet pour le jeu seulement, et ses connexions en cours sont fermées. Le jeu croit à une coupure et revient à l'accueil. Le reste du PC reste en ligne. Rien n'est lu ni modifié dans le jeu.
+Windows ferme d'un coup les connexions en cours du jeu, et de lui seul. Le jeu croit à une coupure et revient à l'accueil, d'où l'on peut repartir aussitôt. Le reste du PC reste en ligne, et rien n'est bloqué. Rien n'est lu ni modifié dans le jeu.
 
 ## Installer
 
