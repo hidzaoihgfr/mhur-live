@@ -20,6 +20,14 @@ jobs:
           cache-on-failure: true
       - run: cargo test --locked --release
       - run: cargo build --locked --release --bin mhur-live --example faux_jeu
+      - name: OpenGL logiciel, pour l'essai seulement
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo pal1000/mesa-dist-win --pattern "mesa3d-*-release-msvc.7z" --output mesa.7z
+          7z x mesa.7z -omesa "x64\opengl32.dll" "x64\libgallium_wgl.dll" "x64\libglapi.dll" | Select-Object -Last 3
+          Get-ChildItem mesa\x64 | Format-Table Name, Length
       - name: Un vrai Windows, un faux jeu
         shell: pwsh
         run: .github\essai.ps1

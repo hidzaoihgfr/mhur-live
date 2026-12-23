@@ -40,30 +40,38 @@ schtasks /query /tn "MHUR Live" 2>&1 | Out-Null; verifier "tâche créée" ($LAS
 schtasks /run /tn "MHUR Live" | Out-Null; Start-Sleep 4
 verifier "jeu fermé : signalé" ((Get-Content $etat -Raw | ConvertFrom-Json).phase -eq "Absent")
 
-$f = New-Object Windows.Forms.Form; $f.BackColor = "SteelBlue"; $f.WindowState = "Maximized"; $f.FormBorderStyle = "None"; $f.Show(); [Windows.Forms.Application]::DoEvents()
+# ---- La coupure elle-même
+function etat { Get-Content $etat -Raw | ConvertFrom-Json }
 $jp = Start-Process "$jeu\HerovsGame-Win64-Shipping.exe" "github.com:443" -PassThru -RedirectStandardOutput jeu.txt -WindowStyle Hidden
-Start-Process $place; Start-Sleep 6; [Windows.Forms.Application]::DoEvents(); Start-Sleep 1
-$h = [F]::FindWindow([NullString]::Value, "MHUR Live"); verifier "fenêtre ouverte" ($h -ne [IntPtr]::Zero)
-$style = [F]::GetWindowLong($h, -20); verifier "au premier plan, sans prendre le clavier" (($style -band 8) -and ($style -band 0x08000000)) ("0x{0:x}" -f $style)
-photo PHOTO1
-# Clic sur le bouton, comme quelqu'un.
-$r = New-Object F+R; $null = [F]::GetWindowRect($h, [ref]$r); $null = [F]::SetCursorPos([int](($r.l + $r.r) / 2), [int]($r.t + ($r.b - $r.t) * 0.56)); Start-Sleep -Milliseconds 400
-[F]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [F]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-Start-Sleep 9; photo PHOTO2
-$s = Get-Content $etat -Raw | ConvertFrom-Json; verifier "coupure en cours" ($s.phase -eq "Cut") "$(Get-Content $etat -Raw)"
+Start-Sleep 5
+schtasks /run /tn "MHUR Live" | Out-Null; Start-Sleep 9
+verifier "coupure en cours" ((etat).phase -eq "Cut" -and (etat).closed -ge 1) "$(Get-Content $etat -Raw)"
+netsh advfirewall firewall show rule name="MHUR Live (temporaire)" | Select-String "Programme|Program|Direction|Enabled|Action" | Select-Object -First 4
 curl.exe -s -o NUL -m 10 https://github.com; verifier "le reste du PC reste en ligne" ($LASTEXITCODE -eq 0)
-Start-Sleep 24; photo PHOTO3
-$s = Get-Content $etat -Raw | ConvertFrom-Json; verifier "coupure finie" ($s.phase -eq "Done" -and $s.closed -ge 1 -and $s.firewall) "$(Get-Content $etat -Raw)"
+Start-Sleep 24
+verifier "coupure finie" ((etat).phase -eq "Done" -and (etat).firewall) "$(Get-Content $etat -Raw)"
 netsh advfirewall firewall show rule name="MHUR Live (temporaire)" | Out-Null; verifier "blocage retiré" ($LASTEXITCODE -ne 0)
-Start-Sleep 4; $dit = Get-Content jeu.txt; $dit | ForEach-Object { "jeu | $_" }
+Start-Sleep 5; $dit = Get-Content jeu.txt; $dit | ForEach-Object { "jeu | $_" }
 $c = @($dit | Select-String "coupé")[0]; $refus = @($dit | Select-String "refusé"); $co = @($dit | Select-String "connecté")
 verifier "le jeu a perdu sa connexion" ($null -ne $c)
 $t = { param($l) [double]::Parse("$l".Split(' ')[0], [Globalization.CultureInfo]::InvariantCulture) }
 if ($c -and $co.Count -ge 2) { $duree = (& $t $co[1]) - (& $t $c); verifier "il ne peut pas revenir pendant la coupure" ($duree -gt 18 -and $duree -lt 35 -and $refus.Count -gt 5) "$duree s, $($refus.Count) refus" } else { verifier "il ne peut pas revenir pendant la coupure" $false "connexions : $($co.Count)" }
 
-# « Rétablir » arrête la coupure tout de suite.
-schtasks /run /tn "MHUR Live" | Out-Null; Start-Sleep 5; New-Item "$env:APPDATA\MHUR Live\retablir" | Out-Null; Start-Sleep 4
-verifier "rétabli plus tôt" ((Get-Content $etat -Raw | ConvertFrom-Json).phase -eq "Done")
+# ---- La fenêtre. Cette machine n'a pas de carte graphique : un OpenGL logiciel la remplace, pour l'essai seulement.
+Copy-Item mesa\x64\*.dll (Split-Path $place) -Force
+$f = New-Object Windows.Forms.Form; $f.BackColor = "SteelBlue"; $f.WindowState = "Maximized"; $f.FormBorderStyle = "None"; $f.Show(); [Windows.Forms.Application]::DoEvents()
+Start-Process $place; Start-Sleep 8; [Windows.Forms.Application]::DoEvents(); Start-Sleep 1
+$h = [F]::FindWindow([NullString]::Value, "MHUR Live"); verifier "fenêtre ouverte" ($h -ne [IntPtr]::Zero)
+$style = [F]::GetWindowLong($h, -20); verifier "au premier plan, sans prendre le clavier" (($style -band 8) -and ($style -band 0x08000000)) ("0x{0:x}" -f $style)
+photo PHOTO1
+function cliquer {
+  $r = New-Object F+R; $null = [F]::GetWindowRect($h, [ref]$r); $null = [F]::SetCursorPos([int](($r.l + $r.r) / 2), [int]($r.t + ($r.b - $r.t) * 0.56)); Start-Sleep -Milliseconds 500
+  [F]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 120; [F]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+}
+cliquer; Start-Sleep 6; photo PHOTO2
+verifier "le bouton lance la coupure" ((etat).phase -eq "Cut") "$(Get-Content $etat -Raw)"
+cliquer; Start-Sleep 4; photo PHOTO3
+verifier "« Rétablir » l'arrête tout de suite" ((etat).phase -eq "Done") "$(Get-Content $etat -Raw)"
 $jp, (Get-Process | Where-Object { $_.Path -eq $place }) | ForEach-Object { $_ } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
 Start-Process $place "--retirer" -Wait; Start-Sleep 5
 verifier "retrait" (-not (Test-Path $place)); schtasks /query /tn "MHUR Live" 2>&1 | Out-Null; verifier "tâche retirée" ($LASTEXITCODE -ne 0)

@@ -42,11 +42,18 @@ pub fn run() {
     let viewport = egui::ViewportBuilder::default().with_title("MHUR Live").with_inner_size(FULL).with_resizable(false).with_decorations(false).with_transparent(true).with_always_on_top().with_icon(icon());
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     let (tx, keys) = channel();
-    let _ = eframe::run_native("MHUR Live", options, Box::new(move |cc| {
+    let r = eframe::run_native("MHUR Live", options, Box::new(move |cc| {
         fonts(&cc.egui_ctx);
         listen(cc.egui_ctx.clone(), tx);
         Ok(Box::new(App::new(keys)))
     }));
+    if let Err(e) = r {
+        let t = format!("La fenêtre n'a pas pu s'ouvrir : la carte graphique ne répond pas comme prévu.\n\n{e}");
+        #[cfg(windows)]
+        crate::win::say(&t);
+        #[cfg(not(windows))]
+        eprintln!("{t}");
+    }
 }
 
 #[cfg(windows)]
