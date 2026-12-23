@@ -1,0 +1,35 @@
+name: Essai sous Windows
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+permissions:
+  contents: write
+concurrency:
+  group: essai
+  cancel-in-progress: true
+jobs:
+  essai:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release --bin mhur-live --example faux_jeu
+      - name: Un vrai Windows, un faux jeu
+        shell: pwsh
+        run: .github\essai.ps1
+      - name: Déposer le programme
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item target\release\mhur-live.exe "MHUR-Live.exe"
+          gh release delete essai --cleanup-tag --yes 2>&1 | Out-Null
+          gh release create essai MHUR-Live.exe --target $env:GITHUB_SHA --prerelease --title "MHUR Live, version d'essai" --notes "Construction du moment."
+          exit $LASTEXITCODE

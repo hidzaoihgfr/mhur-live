@@ -1,0 +1,70 @@
+# MHUR Live sur un vrai Windows, avec un faux Steam et un faux jeu qui garde une connexion ouverte.
+$ErrorActionPreference = "Continue"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class F {
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int l, t, r, b; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, int d, UIntPtr e);
+}
+"@
+$echecs = 0
+function verifier($quoi, $ok, $note = "") { if ($ok) { "ok | $quoi $note" } else { "ÉCHEC | $quoi $note"; $script:echecs++ } }
+function photo($nom) {
+  $r = New-Object F+R; $null = [F]::GetWindowRect([F]::FindWindow([NullString]::Value, "MHUR Live"), [ref]$r)
+  $b = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($b); $g.CopyFromScreen($r.l, $r.t, 0, 0, $b.Size); $g.Dispose()
+  $m = New-Object IO.MemoryStream; $b.Save($m, [Drawing.Imaging.ImageFormat]::Jpeg)
+  [Convert]::ToBase64String($m.ToArray()) -split '(.{300})' | Where-Object { $_ } | ForEach-Object { "$nom|$_" }
+}
+$exe = "$pwd\target\release\mhur-live.exe"; $place = "$env:ProgramFiles\MHUR Live\MHUR Live.exe"; $etat = "$env:APPDATA\MHUR Live\etat.json"
+Set-NetFirewallProfile -All -Enabled True
+# Steam écrit son dossier avec des barres obliques.
+$steam = "C:\Faux Steam"; $jeu = "$steam\steamapps\common\MHUR d'essai\HerovsGame\Binaries\Win64"
+New-Item -ItemType Directory -Force $jeu | Out-Null
+"`"libraryfolders`"`n{`n`t`"path`"`t`t`"C:\\Ailleurs`"`n}" | Set-Content "$steam\steamapps\libraryfolders.vdf"
+"`"AppState`"`n{`n`t`"installdir`"`t`t`"MHUR d'essai`"`n}" | Set-Content "$steam\steamapps\appmanifest_1607250.acf"
+Copy-Item target\release\examples\faux_jeu.exe "$jeu\HerovsGame-Win64-Shipping.exe"
+New-Item -Force "HKCU:\Software\Valve\Steam" | Out-Null; Set-ItemProperty "HKCU:\Software\Valve\Steam" SteamPath "c:/faux steam"
+
+$p = Start-Process $exe "--installer" -Wait -PassThru
+verifier "installation" ($p.ExitCode -eq 0) "code $($p.ExitCode)"; if (Test-Path $etat) { Get-Content $etat }
+verifier "programme en place" (Test-Path $place)
+schtasks /query /tn "MHUR Live" 2>&1 | Out-Null; verifier "tâche créée" ($LASTEXITCODE -eq 0)
+
+# Jeu fermé : rien n'est bloqué.
+schtasks /run /tn "MHUR Live" | Out-Null; Start-Sleep 4
+verifier "jeu fermé : signalé" ((Get-Content $etat -Raw | ConvertFrom-Json).phase -eq "Absent")
+
+$f = New-Object Windows.Forms.Form; $f.BackColor = "SteelBlue"; $f.WindowState = "Maximized"; $f.FormBorderStyle = "None"; $f.Show(); [Windows.Forms.Application]::DoEvents()
+$jp = Start-Process "$jeu\HerovsGame-Win64-Shipping.exe" "github.com:443" -PassThru -RedirectStandardOutput jeu.txt -WindowStyle Hidden
+Start-Process $place; Start-Sleep 6; [Windows.Forms.Application]::DoEvents(); Start-Sleep 1
+$h = [F]::FindWindow([NullString]::Value, "MHUR Live"); verifier "fenêtre ouverte" ($h -ne [IntPtr]::Zero)
+$style = [F]::GetWindowLong($h, -20); verifier "au premier plan, sans prendre le clavier" (($style -band 8) -and ($style -band 0x08000000)) ("0x{0:x}" -f $style)
+photo PHOTO1
+# Clic sur le bouton, comme quelqu'un.
+$r = New-Object F+R; $null = [F]::GetWindowRect($h, [ref]$r); $null = [F]::SetCursorPos([int](($r.l + $r.r) / 2), [int]($r.t + ($r.b - $r.t) * 0.56)); Start-Sleep -Milliseconds 400
+[F]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [F]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
+Start-Sleep 9; photo PHOTO2
+$s = Get-Content $etat -Raw | ConvertFrom-Json; verifier "coupure en cours" ($s.phase -eq "Cut") "$(Get-Content $etat -Raw)"
+curl.exe -s -o NUL -m 10 https://github.com; verifier "le reste du PC reste en ligne" ($LASTEXITCODE -eq 0)
+Start-Sleep 24; photo PHOTO3
+$s = Get-Content $etat -Raw | ConvertFrom-Json; verifier "coupure finie" ($s.phase -eq "Done" -and $s.closed -ge 1 -and $s.firewall) "$(Get-Content $etat -Raw)"
+netsh advfirewall firewall show rule name="MHUR Live (temporaire)" | Out-Null; verifier "blocage retiré" ($LASTEXITCODE -ne 0)
+Start-Sleep 4; $dit = Get-Content jeu.txt; $dit | ForEach-Object { "jeu | $_" }
+$c = @($dit | Select-String "coupé")[0]; $refus = @($dit | Select-String "refusé"); $co = @($dit | Select-String "connecté")
+verifier "le jeu a perdu sa connexion" ($null -ne $c)
+$t = { param($l) [double]::Parse("$l".Split(' ')[0], [Globalization.CultureInfo]::InvariantCulture) }
+if ($c -and $co.Count -ge 2) { $duree = (& $t $co[1]) - (& $t $c); verifier "il ne peut pas revenir pendant la coupure" ($duree -gt 18 -and $duree -lt 35 -and $refus.Count -gt 5) "$duree s, $($refus.Count) refus" } else { verifier "il ne peut pas revenir pendant la coupure" $false "connexions : $($co.Count)" }
+
+# « Rétablir » arrête la coupure tout de suite.
+schtasks /run /tn "MHUR Live" | Out-Null; Start-Sleep 5; New-Item "$env:APPDATA\MHUR Live\retablir" | Out-Null; Start-Sleep 4
+verifier "rétabli plus tôt" ((Get-Content $etat -Raw | ConvertFrom-Json).phase -eq "Done")
+$jp, (Get-Process | Where-Object { $_.Path -eq $place }) | ForEach-Object { $_ } | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+Start-Process $place "--retirer" -Wait; Start-Sleep 5
+verifier "retrait" (-not (Test-Path $place)); schtasks /query /tn "MHUR Live" 2>&1 | Out-Null; verifier "tâche retirée" ($LASTEXITCODE -ne 0)
+"échecs : $echecs"; exit $echecs
